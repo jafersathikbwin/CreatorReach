@@ -138,3 +138,36 @@ def get_settings() -> Settings:
 def reload_settings() -> Settings:
     get_settings.cache_clear()
     return get_settings()
+
+
+def _quote_env(value: str) -> str:
+    cleaned = (value or "").replace("\r", "").replace("\n", " ").strip()
+    cleaned = cleaned.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{cleaned}"'
+
+
+def save_env_values(values: Dict[str, str], env_path: Optional[Path] = None) -> Path:
+    """Write/update keys in the .env file, keeping comments and unrelated keys."""
+    path = env_path or ENV_PATH
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    remaining = dict(values)
+    out: List[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            key = stripped.partition("=")[0].replace("export ", "").strip()
+            if key in remaining:
+                out.append(f"{key}={_quote_env(str(remaining.pop(key)))}")
+                continue
+        out.append(line)
+    for key, val in remaining.items():
+        out.append(f"{key}={_quote_env(str(val))}")
+    path.write_text("\n".join(out).rstrip("\n") + "\n", encoding="utf-8")
+    try:
+        os.chmod(path, 0o600)  # keep secrets private on POSIX systems
+    except OSError:
+        pass
+    for key in values:  # saved values must win over a stale process environment
+        os.environ.pop(key, None)
+    reload_settings()
+    return path
