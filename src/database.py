@@ -6,7 +6,7 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Generator, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Generator, Iterable, List, Optional, Sequence, Set, Tuple
 
 from src.config import get_settings
 
@@ -424,3 +424,94 @@ def get_lead(channel_id: str) -> Optional[Dict[str, Any]]:
     with get_connection() as conn:
         row = conn.execute("SELECT * FROM leads WHERE channel_id = ?", (channel_id,)).fetchone()
     return dict(row) if row else None
+
+
+# --------------------------------------------------------------------------- #
+# Search state (pause / resume)
+# --------------------------------------------------------------------------- #
+def save_search_paused(
+    query: str,
+    next_page_token: Optional[str],
+    page_number: int = 1,
+    min_subs: int = 0,
+    max_subs: int = 10_000_000,
+    regions: Iterable[str] = (),
+) -> None:
+    init_db()
+    with get_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO search_state
+                (id, query, next_page_token, status, page_number, min_subs, max_subs, regions)
+            VALUES (1, ?, ?, 'paused', ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                query = excluded.query,
+                next_page_token = excluded.next_page_token,
+                status = 'paused',
+                page_number = excluded.page_number,
+                min_subs = excluded.min_subs,
+                max_subs = excluded.max_subs,
+                regions = excluded.regions
+            """,
+            (
+                query,
+                next_page_token or "",
+                int(page_number),
+                int(min_subs),
+                int(max_subs),
+                ",".join(regions),
+            ),
+        )
+
+
+def mark_search_completed(query: str = "") -> None:
+    """Complete the search state, but never wipe a *different* paused search."""
+    init_db()
+    with get_connection() as conn:
+        row = conn.execute("SELECT query, status FROM search_state WHERE id = 1").fetchone()
+        if row and row["status"] == "paused" and (row["query"] or "") != query:
+            return
+        conn.execute(
+            """
+            INSERT INTO search_state (id, query, next_page_token, status, page_number)
+            VALUES (1, ?, '', 'completed', 1)
+            ON CONFLICT(id) DO UPDATE SET
+                query = COALESCE(NULLIF(excluded.query, ''), search_state.query),
+                next_page_token = '',
+                status = 'completed'
+            """,
+            (query,),
+        )
+
+
+def get_paused_search() -> Optional[Dict[str, Any]]:
+    init_db()
+    with get_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT id, query, next_page_token, status, page_number, min_subs, max_subs, regions
+            FROM search_state WHERE id = 1 AND status = 'paused'
+            """
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def get_search_state() -> Optional[Dict[str, Any]]:
+    init_db()
+    with get_connection() as conn:
+        row = conn.execute("SELECT * FROM search_state WHERE id = 1").fetchone()
+    return dict(row) if row else None
+
+
+def primary_contact(lead: Dict[str, Any]) -> str:
+    """Human-readable primary contact for tables."""
+    for key, label in (
+        ("email", "Email"),
+        ("linkedin", "LinkedIn"),
+        ("instagram", "Instagram"),
+        ("twitter", "Twitter"),
+    ):
+        value = (lead.get(key) or "").strip()
+        if value:
+            return f"{label}: {value}"
+    return "No contact"
