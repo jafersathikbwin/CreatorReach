@@ -6,7 +6,7 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Generator, List, Set
+from typing import Any, Dict, Generator, List, Optional, Sequence, Set, Tuple
 
 from src.config import get_settings
 
@@ -318,3 +318,109 @@ def delete_lead(channel_id: str) -> None:
     init_db()
     with get_connection() as conn:
         conn.execute("DELETE FROM leads WHERE channel_id = ?", (channel_id,))
+
+
+# --------------------------------------------------------------------------- #
+# Reads
+# --------------------------------------------------------------------------- #
+_LIST_COLUMNS = """
+    channel_id, channel_name, subscriber_count, avg_views, total_views,
+    email, linkedin, instagram, twitter, country, region_hint,
+    lead_score, priority, has_monetization, description, pitch_draft,
+    email_status, stage, notes, sent_at, last_error, created_at
+"""
+_ORDER = "ORDER BY CASE WHEN priority = 'A' THEN 0 ELSE 1 END, lead_score DESC, subscriber_count DESC"
+
+
+def known_channel_ids() -> Set[str]:
+    init_db()
+    with get_connection() as conn:
+        return {row[0] for row in conn.execute("SELECT channel_id FROM leads").fetchall()}
+
+
+def count_leads() -> int:
+    init_db()
+    with get_connection() as conn:
+        return int(conn.execute("SELECT COUNT(*) FROM leads").fetchone()[0])
+
+
+def get_stats() -> Dict[str, int]:
+    init_db()
+    with get_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT COUNT(*) AS total,
+                   SUM(CASE WHEN priority = 'A' THEN 1 ELSE 0 END) AS priority_a,
+                   SUM(CASE WHEN TRIM(email) != '' THEN 1 ELSE 0 END) AS with_email,
+                   SUM(CASE WHEN email_status = 'sent' THEN 1 ELSE 0 END) AS sent,
+                   SUM(CASE WHEN stage = 'replied' THEN 1 ELSE 0 END) AS replied
+            FROM leads
+            """
+        ).fetchone()
+    return {k: int(row[k] or 0) for k in row.keys()}
+
+
+def count_sent_today() -> int:
+    init_db()
+    with get_connection() as conn:
+        return int(
+            conn.execute(
+                "SELECT COUNT(*) FROM leads WHERE email_status = 'sent' "
+                "AND date(sent_at) = date('now')"
+            ).fetchone()[0]
+        )
+
+
+def get_all_leads() -> List[Dict[str, Any]]:
+    rows, _ = query_leads(limit=None)
+    return rows
+
+
+def query_leads(
+    search: str = "",
+    priorities: Optional[Sequence[str]] = None,
+    stages: Optional[Sequence[str]] = None,
+    email_only: bool = False,
+    unsent_only: bool = False,
+    limit: Optional[int] = 50,
+    offset: int = 0,
+) -> Tuple[List[Dict[str, Any]], int]:
+    """Filtered, paginated lead query. Returns (rows, total_matching)."""
+    init_db()
+    where: List[str] = []
+    params: List[Any] = []
+    if search.strip():
+        like = f"%{search.strip().lower()}%"
+        where.append(
+            "(LOWER(channel_name) LIKE ? OR LOWER(email) LIKE ? "
+            "OR LOWER(country) LIKE ? OR LOWER(notes) LIKE ?)"
+        )
+        params.extend([like, like, like, like])
+    if priorities:
+        where.append(f"priority IN ({','.join('?' * len(priorities))})")
+        params.extend(priorities)
+    if stages:
+        where.append(f"stage IN ({','.join('?' * len(stages))})")
+        params.extend(stages)
+    if email_only:
+        where.append("TRIM(email) != ''")
+    if unsent_only:
+        where.append("email_status != 'sent'")
+    clause = f"WHERE {' AND '.join(where)}" if where else ""
+
+    with get_connection() as conn:
+        total = int(conn.execute(f"SELECT COUNT(*) FROM leads {clause}", params).fetchone()[0])
+        sql = f"SELECT {_LIST_COLUMNS} FROM leads {clause} {_ORDER}"
+        q_params = list(params)
+        if limit is not None:
+            sql += " LIMIT ? OFFSET ?"
+            q_params.extend([int(limit), int(max(offset, 0))])
+        rows = conn.execute(sql, q_params).fetchall()
+    return [dict(r) for r in rows], total
+
+
+def get_lead(channel_id: str) -> Optional[Dict[str, Any]]:
+    init_db()
+    with get_connection() as conn:
+        row = conn.execute("SELECT * FROM leads WHERE channel_id = ?", (channel_id,)).fetchone()
+    return dict(row) if row else None
