@@ -18,6 +18,15 @@ TOP_TIER_COUNTRIES = {"US", "GB", "UK"}
 # Absolute priority rule: comparable across searches and batches.
 PRIORITY_A_THRESHOLD = 125
 
+PIPELINE_STAGES = (
+    "new",
+    "contacted",
+    "replied",
+    "demo_booked",
+    "not_interested",
+    "do_not_contact",
+)
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS leads (
     channel_id TEXT PRIMARY KEY,
@@ -206,3 +215,106 @@ def assign_batch_priorities(leads: List[Dict[str, Any]]) -> List[Dict[str, Any]]
     for lead in leads:
         lead["priority"] = priority_for_score(int(lead.get("lead_score") or 0))
     return sorted(leads, key=lambda x: int(x.get("lead_score") or 0), reverse=True)
+
+
+# --------------------------------------------------------------------------- #
+# Writes
+# --------------------------------------------------------------------------- #
+def _has_any_contact(lead: Dict[str, Any]) -> bool:
+    return any(
+        (lead.get(k) or "").strip() for k in ("email", "linkedin", "instagram", "twitter")
+    )
+
+
+def insert_lead(lead: Dict[str, Any]) -> bool:
+    """INSERT OR IGNORE keyed on channel_id. Returns True when a new row was added."""
+    init_db()
+    if not lead.get("channel_id") or not lead.get("channel_name"):
+        raise ValueError("Lead missing required field: channel_id/channel_name")
+    if not _has_any_contact(lead):
+        raise ValueError("Lead missing contact method (email/linkedin/instagram/twitter)")
+
+    with get_connection() as conn:
+        cursor = conn.execute(
+            """
+            INSERT OR IGNORE INTO leads (
+                channel_id, channel_name, subscriber_count, avg_views, total_views,
+                email, linkedin, instagram, twitter,
+                country, region_hint, lead_score, priority, has_monetization,
+                description, pitch_draft, email_status, stage, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                lead["channel_id"],
+                lead["channel_name"],
+                int(lead.get("subscriber_count") or 0),
+                int(lead.get("avg_views") or 0),
+                int(lead.get("total_views") or 0),
+                (lead.get("email") or "").strip(),
+                (lead.get("linkedin") or "").strip(),
+                (lead.get("instagram") or "").strip(),
+                (lead.get("twitter") or "").strip(),
+                (lead.get("country") or "").strip().upper(),
+                (lead.get("region_hint") or "").strip().upper(),
+                int(lead.get("lead_score") or 0),
+                (lead.get("priority") or "B").strip().upper() or "B",
+                1 if int(lead.get("has_monetization") or 0) else 0,
+                lead.get("description") or "",
+                lead.get("pitch_draft") or "",
+                lead.get("email_status") or "pending",
+                lead.get("stage") or "new",
+                utc_now_iso(),
+            ),
+        )
+        return cursor.rowcount > 0
+
+
+def upsert_pitch(channel_id: str, pitch_draft: str) -> None:
+    init_db()
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE leads SET pitch_draft = ? WHERE channel_id = ?",
+            (pitch_draft, channel_id),
+        )
+
+
+def mark_sent(channel_id: str) -> None:
+    init_db()
+    with get_connection() as conn:
+        conn.execute(
+            """
+            UPDATE leads
+            SET email_status = 'sent',
+                sent_at = ?,
+                last_error = '',
+                stage = CASE WHEN stage IN ('', 'new') THEN 'contacted' ELSE stage END
+            WHERE channel_id = ?
+            """,
+            (utc_now_iso(), channel_id),
+        )
+
+
+def mark_failed(channel_id: str, error: str) -> None:
+    init_db()
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE leads SET email_status = 'failed', last_error = ? WHERE channel_id = ?",
+            ((error or "")[:500], channel_id),
+        )
+
+
+def update_lead_crm(channel_id: str, stage: str, notes: str) -> None:
+    init_db()
+    if stage not in PIPELINE_STAGES:
+        raise ValueError(f"Unknown stage: {stage}")
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE leads SET stage = ?, notes = ? WHERE channel_id = ?",
+            (stage, notes or "", channel_id),
+        )
+
+
+def delete_lead(channel_id: str) -> None:
+    init_db()
+    with get_connection() as conn:
+        conn.execute("DELETE FROM leads WHERE channel_id = ?", (channel_id,))
