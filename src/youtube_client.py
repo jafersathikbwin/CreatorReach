@@ -22,7 +22,9 @@ from src.database import (
     calculate_lead_score,
     insert_lead,
     known_channel_ids,
+    mark_search_completed,
     priority_for_score,
+    save_search_paused,
     upsert_pitch,
 )
 from src.llm_pipeline import generate_pitches_bulk
@@ -566,3 +568,82 @@ def _fetch_via_ytscrape(
 
     report(0.9, f"Writing pitches for {len(found)} lead(s)…")
     return _finalize_batch(found)
+
+
+# --------------------------------------------------------------------------- #
+# Public entry point
+# --------------------------------------------------------------------------- #
+def fetch_leads(
+    query: str,
+    min_subs: int = DEFAULT_MIN_SUBS,
+    max_subs: int = DEFAULT_MAX_SUBS,
+    max_results: int = 50,
+    page_token: Optional[str] = None,
+    start_page: int = 1,
+    region_codes: Optional[List[str]] = None,
+    progress_callback: Optional[Callable[[float, str], None]] = None,
+) -> Tuple[List[Dict[str, Any]], Optional[str], bool]:
+    """
+    Search YouTube for contactable channels, score them and write pitches.
+
+    Returns (new_leads, resume_state, used_fallback). Channels already in the database
+    are skipped, so every run only returns genuinely new leads.
+    """
+    min_subs = max(int(min_subs), 0)
+    max_subs = max(int(max_subs), min_subs)
+    regions = _normalize_regions(region_codes)
+
+    def report(pct: float, msg: str) -> None:
+        if progress_callback:
+            progress_callback(min(pct, 1.0), msg)
+
+    try:
+        leads, next_state = _fetch_via_official_api(
+            query=query,
+            min_subs=min_subs,
+            max_subs=max_subs,
+            max_results=max_results,
+            page_token=page_token,
+            start_page=start_page,
+            progress_callback=progress_callback,
+            region_codes=regions,
+        )
+        mark_search_completed(query=query)
+        return leads, next_state, False
+
+    except HttpError as exc:
+        if not _is_quota_error(exc):
+            raise
+
+        resume_state = getattr(exc, "resume_token", page_token)
+        resume_page = getattr(exc, "resume_page", start_page)
+        partial = list(getattr(exc, "partial_leads", []) or [])
+
+        save_search_paused(
+            query=query,
+            next_page_token=resume_state,
+            page_number=max(1, int(resume_page or 1)),
+            min_subs=min_subs,
+            max_subs=max_subs,
+            regions=regions,
+        )
+        report(0.2, "Quota exceeded - switching to scraper fallback…")
+
+        finalized_partial = _finalize_batch(partial) if partial else []
+        try:
+            remaining = max(max_results - len(finalized_partial), 0)
+            scraped = (
+                _fetch_via_ytscrape(query, min_subs, max_subs, remaining, regions, progress_callback)
+                if remaining
+                else []
+            )
+            merged: Dict[str, Dict[str, Any]] = {lead["channel_id"]: lead for lead in finalized_partial}
+            merged.update({lead["channel_id"]: lead for lead in scraped})
+            ordered = sorted(merged.values(), key=lambda x: int(x.get("lead_score") or 0), reverse=True)
+            return ordered, resume_state, True
+        except Exception as scrape_exc:  # noqa: BLE001
+            raise QuotaExceededError(
+                f"Quota exceeded - resume tomorrow. Scraper fallback unavailable: {scrape_exc}",
+                leads=finalized_partial,
+                next_page_token=resume_state,
+            ) from scrape_exc
