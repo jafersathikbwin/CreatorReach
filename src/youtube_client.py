@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 try:  # google client is only needed for live API calls
     from googleapiclient.discovery import build
@@ -17,7 +17,14 @@ except ImportError:  # pragma: no cover - lets pure helpers be imported without 
 
 
 from src.config import get_settings
-from src.database import TARGET_REGION_CODES, calculate_lead_score, priority_for_score, upsert_pitch
+from src.database import (
+    TARGET_REGION_CODES,
+    calculate_lead_score,
+    insert_lead,
+    known_channel_ids,
+    priority_for_score,
+    upsert_pitch,
+)
 from src.llm_pipeline import generate_pitches_bulk
 
 EMAIL_REGEX = re.compile(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}", re.IGNORECASE)
@@ -331,3 +338,151 @@ def _encode_state(tokens: Dict[str, str], exhausted: Set[str]) -> Optional[str]:
     if not tokens and not exhausted:
         return None
     return json.dumps({"tokens": tokens, "exhausted": sorted(exhausted)})
+
+
+# --------------------------------------------------------------------------- #
+# Official API
+# --------------------------------------------------------------------------- #
+def _fetch_via_official_api(
+    query: str,
+    min_subs: int,
+    max_subs: int,
+    max_results: int,
+    page_token: Optional[str],
+    start_page: int,
+    progress_callback: Optional[Callable[[float, str], None]],
+    region_codes: Optional[List[str]] = None,
+) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    youtube = _get_youtube()
+    regions = _normalize_regions(region_codes)
+    state = _decode_state(page_token, regions)
+    tokens: Dict[str, str] = dict(state["tokens"])
+    exhausted: Set[str] = set(state["exhausted"]) & set(regions)
+
+    known = known_channel_ids()
+    found: List[Dict[str, Any]] = []
+    seen: Set[str] = set()
+    scanned = skipped_known = pages = 0
+    turn = 0
+    target = max(1, max_results)
+    snapshot = _encode_state(tokens, exhausted)
+
+    def report(pct: float, msg: str) -> None:
+        if progress_callback:
+            progress_callback(min(pct, 1.0), msg)
+
+    report(0.02, f"Official API · markets {', '.join(regions)}")
+
+    try:
+        while len(found) < target and pages < MAX_SEARCH_PAGES:
+            active = [r for r in regions if r not in exhausted]
+            if not active:
+                break
+            region = active[turn % len(active)]  # round-robin across selected markets
+            turn += 1
+            pages += 1
+            snapshot = _encode_state(tokens, exhausted)  # state *before* this request
+            current_token = tokens.get(region)
+
+            request: Dict[str, Any] = {
+                "part": "snippet",
+                "type": "channel",
+                "q": query,
+                "maxResults": 50,
+                "regionCode": region,
+                "relevanceLanguage": "en",
+            }
+            if current_token:
+                request["pageToken"] = current_token
+
+            response = youtube.search().list(**request).execute()
+            next_token = response.get("nextPageToken")
+            items = response.get("items", [])
+
+            ids: List[str] = []
+            for item in items:
+                cid = (item.get("snippet") or {}).get("channelId") or (item.get("id") or {}).get("channelId")
+                if cid and cid not in seen:
+                    ids.append(cid)
+
+            channels: List[Dict[str, Any]] = []
+            if ids:
+                channels = (
+                    youtube.channels()
+                    .list(part="snippet,statistics,brandingSettings", id=",".join(ids), maxResults=50)
+                    .execute()
+                    .get("items", [])
+                )
+
+            stopped_midpage = False
+            for position, channel in enumerate(channels):
+                scanned += 1
+                cid = channel.get("id") or ""
+                if not cid or cid in seen:
+                    continue
+                seen.add(cid)
+                if cid in known:
+                    skipped_known += 1
+                    continue
+                stats = channel.get("statistics", {})
+                snippet = channel.get("snippet", {})
+                subs = _parse_int(stats.get("subscriberCount"))
+                if subs < min_subs or subs > max_subs:
+                    continue
+                description = snippet.get("description") or ""
+                contacts = extract_contacts(description)
+                if not has_contact(contacts):
+                    continue
+
+                view_count = _parse_int(stats.get("viewCount"))
+                video_count = max(_parse_int(stats.get("videoCount")), 1)
+                lead = _build_lead(
+                    channel_id=cid,
+                    channel_name=snippet.get("title") or "Unknown",
+                    subscriber_count=subs,
+                    avg_views=view_count // video_count,
+                    description=description,
+                    contacts=contacts,
+                    country=_extract_country(channel),
+                    region_hint=region,
+                    total_views=view_count,
+                )
+                insert_lead(lead)
+                found.append(lead)
+                report(
+                    0.05 + 0.85 * (len(found) / target),
+                    f"{len(found)}/{target} leads · market {region} · scanned {scanned} · already saved {skipped_known}",
+                )
+                if len(found) >= target:
+                    # Only a "mid-page" stop if unread channels remain on this page.
+                    stopped_midpage = position < len(channels) - 1
+                    break
+
+            if stopped_midpage:
+                # Keep this page's token so the remaining channels on it are not skipped on resume.
+                if current_token:
+                    tokens[region] = current_token
+                else:
+                    tokens.pop(region, None)  # first page: resume restarts it; known leads are skipped
+                break
+            if next_token:
+                tokens[region] = next_token
+            else:
+                tokens.pop(region, None)
+                exhausted.add(region)
+            if len(found) >= target:
+                break
+    except HttpError as exc:
+        if _is_quota_error(exc):
+            exc.resume_token = snapshot  # type: ignore[attr-defined]
+            exc.resume_page = start_page + pages  # type: ignore[attr-defined]
+            exc.partial_leads = list(found)  # type: ignore[attr-defined]
+        raise
+
+    report(0.92, f"Writing pitches for {len(found)} lead(s)…")
+    ranked = _finalize_batch(found)
+    report(1.0, f"Done - {len(ranked)} new lead(s), {skipped_known} already in your database.")
+    if set(regions) <= exhausted:
+        return ranked, None  # every market fully paged: nothing left to resume
+    remaining = {r: t for r, t in tokens.items() if r not in exhausted}
+    return ranked, _encode_state(remaining, exhausted)
