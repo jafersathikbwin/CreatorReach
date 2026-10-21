@@ -3,7 +3,21 @@
 from __future__ import annotations
 
 import re
-from typing import Dict, Optional
+from typing import Any, Dict, List, Optional
+
+try:  # google client is only needed for live API calls
+    from googleapiclient.discovery import build
+    from googleapiclient.errors import HttpError
+except ImportError:  # pragma: no cover - lets pure helpers be imported without the SDK
+    build = None  # type: ignore[assignment]
+
+    class HttpError(Exception):  # type: ignore[no-redef]
+        """Placeholder when google-api-python-client is not installed."""
+
+
+from src.config import get_settings
+from src.database import calculate_lead_score, priority_for_score, upsert_pitch
+from src.llm_pipeline import generate_pitches_bulk
 
 EMAIL_REGEX = re.compile(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}", re.IGNORECASE)
 LINKEDIN_REGEX = re.compile(
@@ -122,3 +136,107 @@ def detect_monetization(
     # Split URLs on punctuation so "store.example.com" counts but "shopify.com" does not
     blob = re.sub(r"[/._\-]", " ", " ".join(parts))
     return 1 if MONETIZATION_REGEX.search(blob) else 0
+
+
+# --------------------------------------------------------------------------- #
+# Helpers
+# --------------------------------------------------------------------------- #
+def _is_quota_error(error: Exception) -> bool:
+    resp = getattr(error, "resp", None)
+    if resp is None:
+        return False
+    status = int(getattr(resp, "status", 0) or 0)
+    if status not in (403, 429):
+        return False
+    try:
+        raw = error.content  # type: ignore[attr-defined]
+        content = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+    except Exception:  # noqa: BLE001
+        content = str(error)
+    lowered = content.lower()
+    return status == 429 or any(
+        token in lowered for token in ("quota", "exceeded", "daily limit", "ratelimitexceeded", "rate limit")
+    )
+
+
+def _get_youtube():
+    if build is None:
+        raise RuntimeError("google-api-python-client is not installed. Run: pip install -r requirements.txt")
+    key = get_settings().youtube_api_key
+    if not key:
+        raise ValueError("YOUTUBE_API_KEY is not configured. Add it in Settings.")
+    return build("youtube", "v3", developerKey=key, cache_discovery=False)
+
+
+def _parse_int(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _extract_country(channel: Dict[str, Any]) -> str:
+    branding = (channel.get("brandingSettings") or {}).get("channel") or {}
+    country = branding.get("country") or channel.get("snippet", {}).get("country") or ""
+    return str(country).strip().upper()
+
+
+def _build_lead(
+    *,
+    channel_id: str,
+    channel_name: str,
+    subscriber_count: int,
+    avg_views: int,
+    description: str,
+    contacts: Dict[str, str],
+    country: str = "",
+    region_hint: str = "",
+    total_views: int = 0,
+    extra_links: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    monetized = detect_monetization(description, extra_links=extra_links, contacts=contacts)
+    score = calculate_lead_score(
+        subscriber_count=subscriber_count,
+        total_views=total_views,
+        avg_views=avg_views,
+        country=country,
+        has_monetization=monetized,
+        region_hint=region_hint,
+        has_email=bool(contacts.get("email")),
+    )
+    return {
+        "channel_id": channel_id,
+        "channel_name": channel_name or "Unknown",
+        "subscriber_count": int(subscriber_count or 0),
+        "avg_views": int(avg_views or 0),
+        "total_views": int(total_views or 0),
+        "email": contacts.get("email") or "",
+        "linkedin": contacts.get("linkedin") or "",
+        "instagram": contacts.get("instagram") or "",
+        "twitter": contacts.get("twitter") or "",
+        "country": (country or "").upper(),
+        "region_hint": (region_hint or "").upper(),
+        "lead_score": score,
+        "priority": priority_for_score(score),
+        "has_monetization": monetized,
+        "description": description or "",
+        "pitch_draft": "",
+        "email_status": "pending",
+        "stage": "new",
+    }
+
+
+def _finalize_batch(leads: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Generate pitches (emailable leads only, in parallel), persist them, return best-first."""
+    if not leads:
+        return []
+    needs_pitch = [
+        lead for lead in leads if (lead.get("email") or "").strip() and not (lead.get("pitch_draft") or "").strip()
+    ]
+    for channel_id, payload in generate_pitches_bulk(needs_pitch).items():
+        lead = next(item for item in leads if item["channel_id"] == channel_id)
+        lead["pitch_draft"] = payload["pitch"]
+        lead["_pitch_fallback"] = bool(payload["fallback"])
+        lead["_pitch_error"] = payload["error"]
+        upsert_pitch(channel_id, payload["pitch"])
+    return sorted(leads, key=lambda x: int(x.get("lead_score") or 0), reverse=True)
