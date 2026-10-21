@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 try:  # google client is only needed for live API calls
     from googleapiclient.discovery import build
@@ -16,7 +17,7 @@ except ImportError:  # pragma: no cover - lets pure helpers be imported without 
 
 
 from src.config import get_settings
-from src.database import calculate_lead_score, priority_for_score, upsert_pitch
+from src.database import TARGET_REGION_CODES, calculate_lead_score, priority_for_score, upsert_pitch
 from src.llm_pipeline import generate_pitches_bulk
 
 EMAIL_REGEX = re.compile(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}", re.IGNORECASE)
@@ -34,6 +35,27 @@ _BAD_EMAIL_SUFFIXES = (
 )
 _BAD_EMAIL_DOMAINS = {"example.com", "sentry.io", "wixpress.com", "domain.com", "email.com"}
 _BAD_EMAIL_LOCALS = ("noreply", "no-reply", "donotreply", "do-not-reply", "mailer-daemon")
+
+QUOTA_EXCEEDED = "QUOTA_EXCEEDED"
+DEFAULT_MIN_SUBS = 5_000
+DEFAULT_MAX_SUBS = 500_000
+GEO_REGION_CODES = TARGET_REGION_CODES
+MAX_SEARCH_PAGES = 40  # hard stop so one search can never burn the whole daily quota
+
+
+class QuotaExceededError(Exception):
+    """Raised when the official API quota is exhausted and the scraper fallback also fails."""
+
+    def __init__(
+        self,
+        message: str = "Quota exceeded - resume tomorrow",
+        leads: Optional[List[Dict[str, Any]]] = None,
+        next_page_token: Optional[str] = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = QUOTA_EXCEEDED
+        self.leads = leads or []
+        self.next_page_token = next_page_token
 
 
 # --------------------------------------------------------------------------- #
@@ -240,3 +262,72 @@ def _finalize_batch(leads: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         lead["_pitch_error"] = payload["error"]
         upsert_pitch(channel_id, payload["pitch"])
     return sorted(leads, key=lambda x: int(x.get("lead_score") or 0), reverse=True)
+
+
+# --------------------------------------------------------------------------- #
+# Geo / region handling
+# --------------------------------------------------------------------------- #
+COUNTRY_NAME_TO_CODE: Dict[str, str] = {
+    "United States": "US",
+    "United Kingdom": "GB",
+    "Canada": "CA",
+    "Australia": "AU",
+    "Ireland": "IE",
+    "New Zealand": "NZ",
+    "India": "IN",
+    "Germany": "DE",
+    "Singapore": "SG",
+    "France": "FR",
+    "Netherlands": "NL",
+    "Sweden": "SE",
+    "United Arab Emirates": "AE",
+    "South Africa": "ZA",
+    "Philippines": "PH",
+    "Brazil": "BR",
+}
+
+
+def map_geo_to_region_codes(geo_values: Optional[List[str]]) -> List[str]:
+    """Map UI country names or raw ISO codes to YouTube regionCode values."""
+    codes: List[str] = []
+    for value in geo_values or []:
+        raw = str(value or "").strip()
+        if not raw:
+            continue
+        if raw in COUNTRY_NAME_TO_CODE:
+            cc = COUNTRY_NAME_TO_CODE[raw]
+        elif len(raw) == 2 and raw.isalpha():
+            cc = raw.upper()
+        else:
+            cc = next((c for n, c in COUNTRY_NAME_TO_CODE.items() if n.lower() == raw.lower()), "")
+        if cc and cc not in codes:
+            codes.append(cc)
+    return codes
+
+
+def _normalize_regions(region_codes: Optional[List[str]]) -> List[str]:
+    return map_geo_to_region_codes(region_codes) or list(GEO_REGION_CODES)
+
+
+def _decode_state(raw: Optional[str], regions: List[str]) -> Dict[str, Any]:
+    """Resume state: {'tokens': {region: pageToken}, 'exhausted': [region, ...]}."""
+    state: Dict[str, Any] = {"tokens": {}, "exhausted": []}
+    raw = (raw or "").strip()
+    if not raw:
+        return state
+    if raw.startswith("{"):
+        try:
+            data = json.loads(raw)
+            state["tokens"] = {k: v for k, v in (data.get("tokens") or {}).items() if isinstance(v, str) and v}
+            state["exhausted"] = [r for r in (data.get("exhausted") or []) if isinstance(r, str)]
+            return state
+        except (ValueError, AttributeError):
+            return state
+    state["tokens"] = {regions[0]: raw}  # legacy single-token format
+    return state
+
+
+def _encode_state(tokens: Dict[str, str], exhausted: Set[str]) -> Optional[str]:
+    if not tokens and not exhausted:
+        return None
+    return json.dumps({"tokens": tokens, "exhausted": sorted(exhausted)})
