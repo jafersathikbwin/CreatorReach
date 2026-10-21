@@ -1,0 +1,3 @@
+# Optional quota-free scraper fallback (unofficial; relies on YouTube internals and may break).
+# CreatorReach works without it - it only matters once the YouTube API daily quota is used up.
+ytscrape>=2.2.0

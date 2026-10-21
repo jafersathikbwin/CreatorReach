@@ -486,3 +486,83 @@ def _fetch_via_official_api(
         return ranked, None  # every market fully paged: nothing left to resume
     remaining = {r: t for r, t in tokens.items() if r not in exhausted}
     return ranked, _encode_state(remaining, exhausted)
+
+
+# --------------------------------------------------------------------------- #
+# Scraper fallback
+# --------------------------------------------------------------------------- #
+def _fetch_via_ytscrape(
+    query: str,
+    min_subs: int,
+    max_subs: int,
+    max_results: int,
+    regions: List[str],
+    progress_callback: Optional[Callable[[float, str], None]],
+) -> List[Dict[str, Any]]:
+    """Quota-free InnerTube fallback (optional dependency, unofficial, may break)."""
+    try:
+        from ytscrape import SearchFilter, YouTube
+    except ImportError as exc:
+        raise RuntimeError(
+            "Scraper fallback needs the optional 'ytscrape' package: pip install -r requirements-optional.txt"
+        ) from exc
+
+    known = known_channel_ids()
+    found: List[Dict[str, Any]] = []
+    scanned = 0
+    search_cap = max(max_results * 8, 40)
+    region = regions[0] if regions else "US"
+
+    def report(pct: float, msg: str) -> None:
+        if progress_callback:
+            progress_callback(min(pct, 1.0), msg)
+
+    report(0.05, f"Scraper fallback active · region {region}")
+
+    with YouTube(language="en", region=region) as yt:
+        for channel in yt.search(query, filter=SearchFilter.CHANNELS, max_results=search_cap):
+            if len(found) >= max_results:
+                break
+            scanned += 1
+            channel_id = getattr(channel, "channel_id", None) or ""
+            if not channel_id or channel_id in known:
+                continue  # skip channels we already saved
+            try:
+                details = yt.channel(channel_id)
+            except Exception:  # noqa: BLE001
+                continue
+
+            subs = _parse_int(getattr(details, "subscribers", None))
+            if subs < min_subs or subs > max_subs:
+                continue
+            description = getattr(details, "description", None) or ""
+            links = getattr(details, "links", None) or {}
+            if not isinstance(links, dict):
+                links = {}
+            contacts = extract_contacts(description, extra_links=links)
+            if not has_contact(contacts):
+                continue
+
+            view_count = _parse_int(getattr(details, "view_count", None))
+            video_count = max(_parse_int(getattr(details, "video_count", None)), 1)
+            lead = _build_lead(
+                channel_id=channel_id,
+                channel_name=getattr(details, "title", None) or getattr(channel, "title", None) or "Unknown",
+                subscriber_count=subs,
+                avg_views=view_count // video_count if view_count else 0,
+                description=description,
+                contacts=contacts,
+                country=str(getattr(details, "country", None) or "").strip().upper(),
+                region_hint=region,
+                total_views=view_count,
+                extra_links=links,
+            )
+            insert_lead(lead)
+            found.append(lead)
+            report(
+                0.1 + 0.75 * (len(found) / max(1, max_results)),
+                f"Scraper · {len(found)} contactable · scanned {scanned}",
+            )
+
+    report(0.9, f"Writing pitches for {len(found)} lead(s)…")
+    return _finalize_batch(found)
