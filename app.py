@@ -15,9 +15,24 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.config import get_settings  # noqa: E402
-from src.database import count_sent_today, get_stats, init_db, mark_failed, mark_sent  # noqa: E402
+from src.database import (  # noqa: E402
+    count_sent_today,
+    get_paused_search,
+    get_stats,
+    init_db,
+    mark_failed,
+    mark_sent,
+    primary_contact,
+)
 from src.mailer import SmtpConfig, default_subject, is_valid_email, send_many  # noqa: E402
-from src.ui import APP_NAME, APP_TAGLINE, inject_css, stretch  # noqa: E402
+from src.ui import APP_NAME, APP_TAGLINE, banner, inject_css, stretch  # noqa: E402
+from src.youtube_client import (  # noqa: E402
+    DEFAULT_MAX_SUBS,
+    DEFAULT_MIN_SUBS,
+    QuotaExceededError,
+    fetch_leads,
+    map_geo_to_region_codes,
+)
 
 st.set_page_config(
     page_title=APP_NAME,
@@ -25,6 +40,24 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="collapsed",
 )
+
+GEO_COUNTRY_OPTIONS = [
+    "United States", "United Kingdom", "Canada", "Australia", "Ireland", "New Zealand",
+    "India", "Germany", "Singapore", "France", "Netherlands", "Sweden",
+    "United Arab Emirates", "South Africa", "Philippines", "Brazil",
+]
+
+B2B_NICHES = [
+    "SaaS Reviews", "B2B Marketing", "Tech Reviews", "Fitness Coaches", "Finance & Investing",
+    "E-commerce", "Real Estate", "Software Tutorials", "Productivity", "AI Tools",
+    "Business Podcasts", "Agency Growth", "Startup Founders", "Digital Marketing",
+    "Content Marketing", "SEO & Growth", "Sales Training", "HR & Recruiting", "Cybersecurity",
+    "Cloud Computing", "DevTools", "No-Code Tools", "MarTech", "FinTech", "HealthTech",
+    "EdTech", "Creator Economy", "YouTube Growth", "Email Marketing", "LinkedIn Growth",
+    "Product Management", "UX Design", "Web Design Agencies", "Shopify Stores",
+    "Dropshipping", "Amazon Sellers", "Coaching Business", "Online Courses",
+    "Consulting Firms", "Legal Tech",
+]
 
 
 # --------------------------------------------------------------------------- #
@@ -55,6 +88,36 @@ def flash(message: str) -> None:
 
 def smtp_config() -> SmtpConfig:
     return SmtpConfig.from_settings(get_settings())
+
+
+def leads_dataframe(leads: List[Dict[str, Any]], include_pitch: bool = False) -> pd.DataFrame:
+    cols = [
+        "channel_name", "priority", "lead_score", "Monetized?", "country", "subscriber_count",
+        "avg_views", "contact", "email", "linkedin", "instagram", "twitter", "stage",
+        "email_status", "channel_id",
+    ]
+    if include_pitch:
+        cols.insert(-1, "pitch_draft")
+    if not leads:
+        return pd.DataFrame(columns=cols)
+    rows = []
+    for lead in leads:
+        row = dict(lead)
+        row["contact"] = primary_contact(lead)
+        row["Monetized?"] = "Yes" if int(lead.get("has_monetization") or 0) else "No"
+        rows.append(row)
+    df = pd.DataFrame(rows)
+    return df[[c for c in cols if c in df.columns]]
+
+
+def render_api_status_pill() -> None:
+    if st.session_state.get("scrape_is_fallback"):
+        st.markdown(
+            '<div class="ige-api-pill warn">🟡 <b>Scraper fallback used (YouTube API quota exceeded)</b></div>',
+            unsafe_allow_html=True,
+        )
+    else:
+        st.markdown('<div class="ige-api-pill ok">🟢 <b>Official YouTube API</b></div>', unsafe_allow_html=True)
 
 
 def render_header() -> None:
@@ -167,6 +230,150 @@ def maybe_auto_send(leads: List[Dict[str, Any]]) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# Scraper tab
+# --------------------------------------------------------------------------- #
+def run_scrape(
+    *,
+    query: str,
+    min_subs: int,
+    max_subs: int,
+    max_results: int,
+    region_codes: List[str],
+    page_token: Optional[str] = None,
+    start_page: int = 1,
+) -> None:
+    progress = st.progress(0.0, text="Initializing…")
+
+    def on_progress(pct: float, msg: str) -> None:
+        progress.progress(min(max(pct, 0.0), 1.0), text=msg)
+
+    try:
+        leads, _token, is_fallback = fetch_leads(
+            query=query.strip(),
+            min_subs=int(min_subs),
+            max_subs=int(max_subs),
+            max_results=int(max_results),
+            page_token=page_token or None,
+            start_page=start_page,
+            region_codes=region_codes,
+            progress_callback=on_progress,
+        )
+        st.session_state["scrape_is_fallback"] = is_fallback
+        st.session_state["last_scrape"] = leads
+        progress.progress(1.0, text=f"Complete - {len(leads)} new lead(s)")
+        mode = "scraper fallback" if is_fallback else "official API"
+        if leads:
+            a_count = sum(1 for lead in leads if lead.get("priority") == "A")
+            template_n = sum(1 for lead in leads if lead.get("_pitch_fallback"))
+            text = f"Found {len(leads)} new lead(s) via {mode} · {a_count} Priority A."
+            if template_n:
+                reason = next((lead["_pitch_error"] for lead in leads if lead.get("_pitch_error")), "")
+                text += f" {template_n} pitch(es) used the built-in template (Groq unavailable: {reason or 'no key'})."
+            st.session_state["scrape_notice"] = ("success", text)
+        else:
+            st.session_state["scrape_notice"] = (
+                "info",
+                f"No new contactable leads found via {mode}. Try a different keyword, wider "
+                "subscriber range or more markets (channels already saved are skipped).",
+            )
+        maybe_auto_send(leads)
+    except QuotaExceededError as exc:
+        st.session_state["scrape_is_fallback"] = True
+        st.session_state["last_scrape"] = exc.leads
+        progress.progress(1.0, text="Quota exceeded - resume tomorrow")
+        st.session_state["scrape_notice"] = (
+            "warn",
+            f"YouTube API quota is used up. Progress is saved - use <b>Resume search</b> tomorrow. ({exc})",
+        )
+    except Exception as exc:  # noqa: BLE001
+        progress.empty()
+        st.session_state["scrape_notice"] = ("error", f"Scrape failed: {exc}")
+
+
+def tab_scraper() -> None:
+    st.subheader("Lead Scraper")
+    st.caption(
+        "Searches selected markets in rotation · keeps only channels with a contact · "
+        "skips channels you already saved · Priority A = score ≥ 125"
+    )
+    render_api_status_pill()
+
+    with st.container(border=True):
+        niche = st.selectbox(
+            "Search niche",
+            options=B2B_NICHES,
+            index=None,
+            placeholder="Select a niche…",
+            key="scrape_niche",
+        )
+        custom_query = st.text_input(
+            "Or enter a custom search keyword",
+            placeholder="e.g. B2B SaaS onboarding, dental marketing agency",
+            key="scrape_custom_query",
+        )
+        geo = st.multiselect(
+            "Geo markets",
+            options=GEO_COUNTRY_OPTIONS,
+            default=["United States", "United Kingdom"],
+            help="Searched in rotation, so every selected market is represented.",
+            key="scrape_geo",
+        )
+        c2, c3, c4 = st.columns(3)
+        min_subs = c2.number_input("Min subscribers", min_value=0, value=DEFAULT_MIN_SUBS, step=500, key="scrape_min_subs")
+        max_subs = c3.number_input("Max subscribers", min_value=0, value=DEFAULT_MAX_SUBS, step=1000, key="scrape_max_subs")
+        max_results = c4.number_input("Max new leads", min_value=5, max_value=100, value=15, step=5, key="scrape_max_results")
+
+        paused = get_paused_search()
+        if paused:
+            paused_query = paused.get("query") or "unknown"
+            page = int(paused.get("page_number") or 1)
+            token = (paused.get("next_page_token") or "").strip() or None
+            saved_regions = [r for r in (paused.get("regions") or "").split(",") if r]
+            banner("info", "A search was paused by the YouTube quota. Resume continues where it stopped, with the same filters.")
+            if st.button(f"Resume search: {paused_query} (page {page})", type="primary", key="resume_search_btn"):
+                run_scrape(
+                    query=paused_query,
+                    min_subs=int(paused.get("min_subs") or min_subs),
+                    max_subs=int(paused.get("max_subs") or max_subs),
+                    max_results=int(max_results),
+                    region_codes=saved_regions or map_geo_to_region_codes(list(geo)),
+                    page_token=token,
+                    start_page=page,
+                )
+
+        if st.button("Start new search", type="primary", key="find_leads_btn"):
+            query = (custom_query or "").strip() or (str(niche).strip() if niche else "")
+            region_codes = map_geo_to_region_codes(list(geo))
+            if not query:
+                st.warning("Select a niche or enter a custom keyword.")
+            elif not region_codes:
+                st.warning("Select at least one geo market.")
+            elif min_subs > max_subs:
+                st.warning("Min subscribers cannot exceed max subscribers.")
+            else:
+                run_scrape(
+                    query=query,
+                    min_subs=int(min_subs),
+                    max_subs=int(max_subs),
+                    max_results=int(max_results),
+                    region_codes=region_codes,
+                )
+
+    notice = st.session_state.get("scrape_notice")
+    if notice:
+        kind, text = notice
+        if kind == "success":
+            st.success(text)
+        elif kind == "error":
+            st.error(text)
+        else:
+            banner("warn" if kind == "warn" else "info", text)
+    if st.session_state.get("last_scrape"):
+        st.caption("Results of the last scrape in this session")
+        stretch(st.dataframe, leads_dataframe(st.session_state["last_scrape"]), hide_index=True)
+
+
+# --------------------------------------------------------------------------- #
 def main() -> None:
     inject_css()
     require_login()
@@ -176,6 +383,10 @@ def main() -> None:
     message = st.session_state.pop("flash", None)
     if message:
         st.success(message)
+
+    (tab1,) = st.tabs(["Lead Scraper"])
+    with tab1:
+        tab_scraper()
 
 
 main()
