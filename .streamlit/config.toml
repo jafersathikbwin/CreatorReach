@@ -1,0 +1,12 @@
+[server]
+headless = true
+# Local only by default. Change to 0.0.0.0 only if you also set APP_PASSWORD.
+address = "127.0.0.1"
+port = 8501
+
+[browser]
+gatherUsageStats = false
+
+[theme]
+base = "dark"
+primaryColor = "#6366f1"
