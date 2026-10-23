@@ -1,5 +1,7 @@
 # Secrets and local data - never commit these
 .env
+.env.*
+!.env.example
 *.db
 *.db-journal
 *.sqlite3
@@ -17,6 +19,11 @@ build/
 dist/
 *.egg-info/
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.log
 
 # Editors / OS
 .idea/
