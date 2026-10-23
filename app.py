@@ -28,9 +28,18 @@ from src.database import (  # noqa: E402
     primary_contact,
     query_leads,
     update_lead_crm,
+    upsert_pitch,
 )
-from src.mailer import SmtpConfig, default_subject, is_valid_email, send_many  # noqa: E402
-from src.ui import APP_NAME, APP_TAGLINE, banner, inject_css, stretch  # noqa: E402
+from src.llm_pipeline import generate_pitches_bulk  # noqa: E402
+from src.mailer import (  # noqa: E402
+    MailError,
+    SmtpConfig,
+    default_subject,
+    is_valid_email,
+    send_many,
+    send_one,
+)
+from src.ui import APP_NAME, APP_TAGLINE, banner, inject_css, metric_row, stretch  # noqa: E402
 from src.youtube_client import (  # noqa: E402
     DEFAULT_MAX_SUBS,
     DEFAULT_MIN_SUBS,
@@ -483,6 +492,151 @@ def tab_leads() -> None:
 
 
 # --------------------------------------------------------------------------- #
+# Outreach tab
+# --------------------------------------------------------------------------- #
+def tab_outreach() -> None:
+    st.subheader("Outreach")
+    settings = get_settings()
+    cfg = smtp_config()
+
+    report = st.session_state.pop("send_report", None)
+    if report:
+        render_send_report(report)
+
+    if not cfg.configured:
+        banner("warn", "SMTP is not configured. Open Settings and add host, port, email and password.")
+
+    sent_today = count_sent_today()
+    remaining = max(settings.daily_send_limit - sent_today, 0)
+    metric_row(
+        [
+            ("Sent today", f"{sent_today} / {settings.daily_send_limit}"),
+            ("Remaining today", remaining),
+            ("Delay between emails", f"{settings.send_delay_seconds}s"),
+            ("Sending as", cfg.username or "not set"),
+        ]
+    )
+
+    f1, f2, f3, f4 = st.columns([2, 1, 1, 1])
+    search = f1.text_input("Search", key="out_search")
+    only_a = f2.checkbox("Priority A only", key="out_a")
+    unsent = f3.checkbox("Unsent only", value=True, key="out_unsent")
+    page_size = f4.selectbox("Rows", [25, 50, 100], index=1, key="out_size")
+
+    allowed_stages = [s for s in PIPELINE_STAGES if s != "do_not_contact"]
+    query_args = dict(
+        search=search,
+        priorities=["A"] if only_a else None,
+        stages=allowed_stages,
+        email_only=True,
+        unsent_only=unsent,
+    )
+    _, total = query_leads(limit=1, **query_args)
+    if total == 0:
+        st.info("No emailable leads match. Scrape more channels, or adjust the filters.")
+        return
+    page = pager(total, page_size, "out_page")
+    rows, _ = query_leads(limit=page_size, offset=page * page_size, **query_args)
+    by_id = {r["channel_id"]: r for r in rows}
+
+    editor_df = pd.DataFrame(
+        [
+            {
+                "select": False,
+                "channel_name": r["channel_name"],
+                "priority": r["priority"],
+                "lead_score": r["lead_score"],
+                "email": r["email"],
+                "stage": r["stage"],
+                "email_status": r["email_status"],
+                "pitch_draft": r["pitch_draft"] or "",
+                "last_error": r["last_error"] or "",
+                "channel_id": r["channel_id"],
+            }
+            for r in rows
+        ]
+    )
+    sig = abs(hash((search, only_a, unsent, page, page_size)))
+    with st.container(border=True):
+        st.caption(f"{total} emailable lead(s) · edit pitches inline · tick Select, then send")
+        edited = stretch(
+            st.data_editor,
+            editor_df,
+            hide_index=True,
+            num_rows="fixed",
+            key=f"out_editor_{sig}",
+            column_config={
+                "select": st.column_config.CheckboxColumn("Select", default=False, width="small"),
+                "channel_name": st.column_config.TextColumn("Lead", width="medium"),
+                "priority": st.column_config.TextColumn("Pri", width="small"),
+                "lead_score": st.column_config.NumberColumn("Score", width="small"),
+                "pitch_draft": st.column_config.TextColumn("Pitch (editable)", width="large"),
+                "last_error": st.column_config.TextColumn("Last error", width="medium"),
+                "channel_id": None,
+            },
+            disabled=[c for c in editor_df.columns if c not in ("select", "pitch_draft")],
+        )
+
+    for _, row in edited.iterrows():  # persist pitch edits
+        cid = str(row["channel_id"])
+        new_pitch = str(row["pitch_draft"] or "")
+        if new_pitch != (by_id[cid]["pitch_draft"] or ""):
+            upsert_pitch(cid, new_pitch)
+            by_id[cid]["pitch_draft"] = new_pitch
+
+    confirm = st.checkbox(
+        "I confirm these are relevant business contacts I am allowed to email, and my sender details are accurate.",
+        key="out_confirm",
+    )
+    b1, b2, b3, _ = st.columns([1, 1, 1, 1])
+    send_clicked = b1.button("Send selected", type="primary", key="send_selected")
+    test_clicked = b2.button("Send test to myself", key="send_test")
+    gen_clicked = b3.button("Write missing pitches", key="gen_missing")
+
+    if test_clicked:
+        if not cfg.configured:
+            st.warning("Configure SMTP in Settings first.")
+        else:
+            sample = next((r["pitch_draft"] for r in rows if r["pitch_draft"]), "This is a test email from CreatorReach.")
+            try:
+                send_one(cfg, cfg.reply_to or cfg.username, "CreatorReach test email", sample)
+                st.success(f"Test email sent to {cfg.reply_to or cfg.username}. Check how it looks.")
+            except MailError as exc:
+                st.error(f"Test failed: {exc}")
+
+    if gen_clicked:
+        missing = [r for r in rows if not (r["pitch_draft"] or "").strip()]
+        if not missing:
+            st.info("Every visible lead already has a pitch.")
+        else:
+            with st.spinner(f"Writing {len(missing)} pitch(es)…"):
+                for cid, payload in generate_pitches_bulk(missing).items():
+                    upsert_pitch(cid, payload["pitch"])
+            flash(f"Wrote {len(missing)} pitch(es).")
+            st.rerun()
+
+    if send_clicked:
+        chosen_ids = [str(r["channel_id"]) for _, r in edited.iterrows() if bool(r["select"])]
+        if not cfg.configured:
+            st.warning("Configure SMTP in Settings before sending.")
+        elif not chosen_ids:
+            st.info("Tick at least one lead in the Select column.")
+        elif not confirm:
+            st.warning("Please tick the confirmation box before sending.")
+        elif remaining <= 0:
+            st.warning("Today's send limit is reached. Raise it in Settings or continue tomorrow.")
+        else:
+            sendable, skipped = select_sendable([by_id[cid] for cid in chosen_ids])
+            for reason in skipped:
+                st.caption(f"Skipped - {reason}")
+            if not sendable:
+                st.warning("None of the selected leads can be emailed.")
+            else:
+                st.session_state["send_report"] = send_leads(sendable)
+                st.rerun()
+
+
+# --------------------------------------------------------------------------- #
 def main() -> None:
     inject_css()
     require_login()
@@ -493,11 +647,13 @@ def main() -> None:
     if message:
         st.success(message)
 
-    tab1, tab2 = st.tabs(["Lead Scraper", "Leads"])
+    tab1, tab2, tab3 = st.tabs(["Lead Scraper", "Leads", "Outreach"])
     with tab1:
         tab_scraper()
     with tab2:
         tab_leads()
+    with tab3:
+        tab_outreach()
 
 
 main()
