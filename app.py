@@ -16,11 +16,12 @@ ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.config import get_settings  # noqa: E402
+from src.config import get_settings, save_env_values  # noqa: E402
 from src.database import (  # noqa: E402
     PIPELINE_STAGES,
     count_sent_today,
     get_paused_search,
+    get_search_state,
     get_stats,
     init_db,
     mark_failed,
@@ -38,6 +39,7 @@ from src.mailer import (  # noqa: E402
     is_valid_email,
     send_many,
     send_one,
+    test_connection,
 )
 from src.ui import APP_NAME, APP_TAGLINE, banner, inject_css, metric_row, stretch  # noqa: E402
 from src.youtube_client import (  # noqa: E402
@@ -637,6 +639,136 @@ def tab_outreach() -> None:
 
 
 # --------------------------------------------------------------------------- #
+# Settings tab
+# --------------------------------------------------------------------------- #
+def tab_settings() -> None:
+    st.subheader("Settings")
+    settings = get_settings()
+    cfg = smtp_config()
+    paused = get_paused_search()
+    state = get_search_state()
+
+    if st.session_state.get("scrape_is_fallback") or paused:
+        yt_status = "Quota used up - resume later"
+    elif not settings.youtube_api_key:
+        yt_status = "API key missing"
+    elif state and state.get("status") == "completed":
+        yt_status = "Ready (last search completed)"
+    else:
+        yt_status = "Ready"
+    groq_n = len(settings.groq_keys())
+
+    with st.container(border=True):
+        st.markdown("##### Status")
+        st.markdown(
+            f"""
+            <div class="ige-stat-row">
+              <div class="ige-stat"><div class="label">YouTube API</div><div class="value">{yt_status}</div></div>
+              <div class="ige-stat"><div class="label">Groq keys loaded</div><div class="value">{groq_n}</div></div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+    with st.container(border=True):
+        st.markdown("##### API keys")
+        st.caption("Saved to the local `.env` file (never uploaded). Separate multiple Groq keys with commas.")
+        with st.form("keys_form"):
+            yt_key = st.text_input("YOUTUBE_API_KEY", value=settings.youtube_api_key, type="password")
+            groq_keys = st.text_input("GROQ_API_KEYS", value=settings.groq_api_keys, type="password")
+            if st.form_submit_button("Save keys", type="primary"):
+                save_env_values({"YOUTUBE_API_KEY": yt_key, "GROQ_API_KEYS": groq_keys})
+                flash("API keys saved.")
+                st.rerun()
+
+    with st.container(border=True):
+        st.markdown("##### Email (SMTP)")
+        st.caption("Port 587 uses STARTTLS, port 465 uses SSL. Gmail/Outlook need an App Password.")
+        with st.form("smtp_form"):
+            c1, c2 = st.columns(2)
+            host = c1.text_input("Host", value=settings.smtp_host, placeholder="smtp.gmail.com")
+            email = c1.text_input("Email (login)", value=settings.smtp_email, placeholder="you@company.com")
+            sender = c1.text_input("Sender name", value=settings.sender_name, placeholder="Alex from IncuBrix")
+            port = c2.number_input("Port", min_value=1, max_value=65535, value=int(settings.smtp_port))
+            password = c2.text_input("Password / App password", value=settings.smtp_password, type="password")
+            reply_to = c2.text_input("Reply-To (optional)", value=settings.reply_to)
+            if st.form_submit_button("Save email settings", type="primary"):
+                save_env_values(
+                    {
+                        "SMTP_HOST": host,
+                        "SMTP_PORT": str(int(port)),
+                        "SMTP_EMAIL": email,
+                        "SMTP_PASSWORD": password,
+                        "SENDER_NAME": sender,
+                        "REPLY_TO": reply_to,
+                    }
+                )
+                flash("Email settings saved.")
+                st.rerun()
+        if cfg.configured:
+            banner("info", "SMTP details are filled in.")
+            if st.button("Test SMTP login", key="test_smtp"):
+                try:
+                    test_connection(cfg)
+                    st.success("Connected and logged in successfully.")
+                except MailError as exc:
+                    st.error(str(exc))
+        else:
+            banner("warn", "SMTP is incomplete - sending stays disabled.")
+
+    with st.container(border=True):
+        st.markdown("##### Brand and email content")
+        st.caption("Used in AI pitches, email subjects and the footer of every email.")
+        with st.form("brand_form"):
+            brand = st.text_input("Your company / product name", value=settings.brand_name)
+            description = st.text_area("One-line description of what you offer", value=settings.brand_description, height=80)
+            address = st.text_input(
+                "Postal address (shown in email footer - required by CAN-SPAM in the US)",
+                value=settings.postal_address,
+            )
+            if st.form_submit_button("Save brand settings", type="primary"):
+                save_env_values({"BRAND_NAME": brand, "BRAND_DESCRIPTION": description, "POSTAL_ADDRESS": address})
+                flash("Brand settings saved.")
+                st.rerun()
+
+    with st.container(border=True):
+        st.markdown("##### Sending safeguards")
+        with st.form("limits_form"):
+            c1, c2 = st.columns(2)
+            limit = c1.number_input("Daily send limit", min_value=0, max_value=2000, value=int(settings.daily_send_limit))
+            delay = c2.number_input("Seconds between emails", min_value=0, max_value=600, value=int(settings.send_delay_seconds))
+            if st.form_submit_button("Save limits", type="primary"):
+                save_env_values({"DAILY_SEND_LIMIT": str(int(limit)), "SEND_DELAY_SECONDS": str(int(delay))})
+                flash("Limits saved.")
+                st.rerun()
+        st.toggle(
+            "Auto-send new leads right after scraping",
+            key="auto_send_emails",
+            help="Off by default. Still honours the daily limit and the delay between emails.",
+        )
+        if st.session_state.get("auto_send_emails"):
+            banner("warn", "Auto-send is ON for this session. Emails go out without a manual review step.")
+
+    with st.container(border=True):
+        st.markdown("##### Access protection")
+        st.caption("Set a password if this app is reachable by anyone other than you.")
+        with st.form("security_form"):
+            new_pw = st.text_input("New app password", type="password", placeholder="Leave empty to keep the current one")
+            remove_pw = st.checkbox("Remove password protection", disabled=not settings.app_password)
+            if st.form_submit_button("Save", type="primary"):
+                if remove_pw:
+                    save_env_values({"APP_PASSWORD": ""})
+                    flash("Password protection removed.")
+                    st.rerun()
+                elif new_pw.strip():
+                    save_env_values({"APP_PASSWORD": new_pw.strip()})
+                    st.session_state["authed"] = True
+                    flash("App password saved.")
+                    st.rerun()
+        st.caption("Status: " + ("password protected" if settings.app_password else "open (no password)"))
+
+
+# --------------------------------------------------------------------------- #
 def main() -> None:
     inject_css()
     require_login()
@@ -647,13 +779,15 @@ def main() -> None:
     if message:
         st.success(message)
 
-    tab1, tab2, tab3 = st.tabs(["Lead Scraper", "Leads", "Outreach"])
+    tab1, tab2, tab3, tab4 = st.tabs(["Lead Scraper", "Leads", "Outreach", "Settings"])
     with tab1:
         tab_scraper()
     with tab2:
         tab_leads()
     with tab3:
         tab_outreach()
+    with tab4:
+        tab_settings()
 
 
 main()
