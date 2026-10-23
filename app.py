@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hmac
+import io
+import math
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -16,6 +18,7 @@ if str(ROOT) not in sys.path:
 
 from src.config import get_settings  # noqa: E402
 from src.database import (  # noqa: E402
+    PIPELINE_STAGES,
     count_sent_today,
     get_paused_search,
     get_stats,
@@ -23,6 +26,8 @@ from src.database import (  # noqa: E402
     mark_failed,
     mark_sent,
     primary_contact,
+    query_leads,
+    update_lead_crm,
 )
 from src.mailer import SmtpConfig, default_subject, is_valid_email, send_many  # noqa: E402
 from src.ui import APP_NAME, APP_TAGLINE, banner, inject_css, stretch  # noqa: E402
@@ -59,6 +64,8 @@ B2B_NICHES = [
     "Consulting Firms", "Legal Tech",
 ]
 
+STAGE_LABELS = {s: s.replace("_", " ").title() for s in PIPELINE_STAGES}
+
 
 # --------------------------------------------------------------------------- #
 # Small helpers
@@ -84,6 +91,15 @@ def require_login() -> None:
 
 def flash(message: str) -> None:
     st.session_state["flash"] = message
+
+
+def pager(total: int, size: int, key: str) -> int:
+    """Return the zero-based page index chosen by the user."""
+    pages = max(1, math.ceil(total / max(size, 1)))
+    if st.session_state.get(key, 1) > pages:
+        st.session_state[key] = pages
+    page = st.number_input(f"Page (of {pages})", min_value=1, max_value=pages, value=1, step=1, key=key)
+    return int(page) - 1
 
 
 def smtp_config() -> SmtpConfig:
@@ -374,6 +390,99 @@ def tab_scraper() -> None:
 
 
 # --------------------------------------------------------------------------- #
+# Leads tab (CRM)
+# --------------------------------------------------------------------------- #
+def tab_leads() -> None:
+    st.subheader("Leads")
+    f1, f2, f3, f4 = st.columns([2, 1, 1, 1])
+    search = f1.text_input("Search name, email, country or notes", key="leads_search")
+    priorities = f2.multiselect("Priority", ["A", "B"], key="leads_priority")
+    stages = f3.multiselect("Stage", list(PIPELINE_STAGES), format_func=lambda s: STAGE_LABELS[s], key="leads_stage")
+    page_size = f4.selectbox("Rows per page", [25, 50, 100], index=1, key="leads_size")
+    email_only = st.checkbox("Only leads with an email", key="leads_email_only")
+
+    _, total = query_leads(
+        search=search, priorities=priorities or None, stages=stages or None,
+        email_only=email_only, limit=1,
+    )
+    page = pager(total, page_size, "leads_page")
+    rows, _ = query_leads(
+        search=search, priorities=priorities or None, stages=stages or None,
+        email_only=email_only, limit=page_size, offset=page * page_size,
+    )
+
+    with st.container(border=True):
+        st.caption(f"{total} lead(s) match · edit Stage and Notes directly in the table.")
+        if not rows:
+            st.info("No leads yet. Run the Lead Scraper to populate the database.")
+            return
+
+        view = pd.DataFrame(
+            [
+                {
+                    "channel_name": r["channel_name"],
+                    "priority": r["priority"],
+                    "lead_score": r["lead_score"],
+                    "monetized": "Yes" if r["has_monetization"] else "No",
+                    "country": r["country"] or r["region_hint"],
+                    "subscribers": r["subscriber_count"],
+                    "contact": primary_contact(r),
+                    "stage": r["stage"] or "new",
+                    "notes": r["notes"] or "",
+                    "email_status": r["email_status"],
+                    "sent_at": r["sent_at"],
+                    "channel_id": r["channel_id"],
+                }
+                for r in rows
+            ]
+        )
+        sig = abs(hash((search, tuple(priorities), tuple(stages), email_only, page, page_size)))
+        edited = stretch(
+            st.data_editor,
+            view,
+            hide_index=True,
+            num_rows="fixed",
+            key=f"leads_editor_{sig}",
+            column_config={
+                "channel_name": st.column_config.TextColumn("Lead", width="medium"),
+                "stage": st.column_config.SelectboxColumn("Stage", options=list(PIPELINE_STAGES), required=True),
+                "notes": st.column_config.TextColumn("Notes", width="large"),
+                "channel_id": None,
+            },
+            disabled=[c for c in view.columns if c not in ("stage", "notes")],
+        )
+        changed = 0
+        for old, new in zip(view.to_dict("records"), edited.to_dict("records")):
+            if old["stage"] != new["stage"] or (old["notes"] or "") != (new["notes"] or ""):
+                update_lead_crm(new["channel_id"], new["stage"], new["notes"] or "")
+                changed += 1
+        if changed:
+            st.toast(f"Saved {changed} change(s)")
+
+    all_rows, _ = query_leads(
+        search=search, priorities=priorities or None, stages=stages or None,
+        email_only=email_only, limit=None,
+    )
+    export_df = leads_dataframe(all_rows, include_pitch=True)
+    buffer = io.BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        export_df.to_excel(writer, index=False, sheet_name="leads")
+    e1, e2, _ = st.columns([1, 1, 3])
+    e1.download_button(
+        f"Export {len(all_rows)} to Excel",
+        data=buffer.getvalue(),
+        file_name="creatorreach_leads.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+    e2.download_button(
+        "Export CSV",
+        data=export_df.to_csv(index=False).encode("utf-8"),
+        file_name="creatorreach_leads.csv",
+        mime="text/csv",
+    )
+
+
+# --------------------------------------------------------------------------- #
 def main() -> None:
     inject_css()
     require_login()
@@ -384,9 +493,11 @@ def main() -> None:
     if message:
         st.success(message)
 
-    (tab1,) = st.tabs(["Lead Scraper"])
+    tab1, tab2 = st.tabs(["Lead Scraper", "Leads"])
     with tab1:
         tab_scraper()
+    with tab2:
+        tab_leads()
 
 
 main()
