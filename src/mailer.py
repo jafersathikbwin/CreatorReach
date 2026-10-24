@@ -9,7 +9,7 @@ import ssl
 import time
 from dataclasses import dataclass
 from email.message import EmailMessage
-from email.utils import formataddr, formatdate, make_msgid
+from email.utils import formataddr, formatdate, make_msgid, parseaddr
 from typing import Any, Callable, Dict, List, Optional
 
 from src.config import Settings
@@ -88,7 +88,8 @@ def build_message(cfg: SmtpConfig, to_addr: str, subject: str, body: str) -> Ema
     msg["Message-ID"] = make_msgid(domain=cfg.username.split("@")[-1] or None)
     if cfg.reply_to:
         msg["Reply-To"] = cfg.reply_to
-    msg["List-Unsubscribe"] = f"<mailto:{cfg.reply_to or cfg.username}?subject=unsubscribe>"
+    unsubscribe_to = parseaddr(cfg.reply_to)[1] or cfg.username
+    msg["List-Unsubscribe"] = f"<mailto:{unsubscribe_to}?subject=unsubscribe>"
     msg.set_content(body.rstrip() + "\n" + build_footer(cfg))
     return msg
 

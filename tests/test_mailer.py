@@ -26,6 +26,12 @@ class MailerTests(unittest.TestCase):
         self.assertIn("1 Main St", body)
         self.assertIn("Alex", msg["From"])
 
+    def test_list_unsubscribe_uses_bare_address(self):
+        msg = mailer.build_message(cfg(reply_to="Alex <reply@co.com>"), "to@x.org", "Hi", "Body")
+        self.assertEqual(msg["List-Unsubscribe"], "<mailto:reply@co.com?subject=unsubscribe>")
+        msg = mailer.build_message(cfg(reply_to=""), "to@x.org", "Hi", "Body")
+        self.assertEqual(msg["List-Unsubscribe"], "<mailto:me@co.com?subject=unsubscribe>")
+
     def test_invalid_recipient_rejected(self):
         with self.assertRaises(MailError):
             mailer.build_message(cfg(), "not-an-email", "s", "b")
