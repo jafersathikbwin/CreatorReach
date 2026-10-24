@@ -87,6 +87,18 @@ class MailerTests(unittest.TestCase):
         self.assertEqual(sleeps, [7, 7])  # between attempts only, none after the cap
         self.assertEqual(len(persisted), 4)  # every outcome persisted immediately
 
+    def test_send_many_continues_after_unexpected_error(self):
+        items = [{"channel_id": f"c{i}", "to": f"u{i}@x.org", "subject": "s", "body": "b"} for i in range(3)]
+
+        def fake_send(c, to, s, b):
+            if to == "u1@x.org":
+                raise ValueError("bad header")
+
+        with mock.patch.object(mailer, "send_one", side_effect=fake_send):
+            results = mailer.send_many(cfg(), items, delay_seconds=0)
+        self.assertEqual([r["ok"] for r in results], [True, False, True])
+        self.assertIn("ValueError", results[1]["error"])
+
     def test_send_many_zero_cap_sends_nothing(self):
         items = [{"channel_id": "c", "to": "u@x.org", "subject": "s", "body": "b"}]
         with mock.patch.object(mailer, "send_one") as m:

@@ -198,6 +198,8 @@ def send_many(
             outcome = {**base, "ok": True, "skipped": False, "error": ""}
         except MailError as exc:
             outcome = {**base, "ok": False, "skipped": False, "error": str(exc)}
+        except Exception as exc:  # noqa: BLE001 - one bad item must not abort the batch
+            outcome = {**base, "ok": False, "skipped": False, "error": friendly_error(exc)}
         results.append(outcome)
         if on_result:
             on_result(outcome)
