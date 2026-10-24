@@ -376,6 +376,12 @@ def get_all_leads() -> List[Dict[str, Any]]:
     return rows
 
 
+def _like_pattern(term: str) -> str:
+    """Contains-pattern for LIKE in which %, _ and backslash in the search text match literally."""
+    escaped = term.strip().lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
 def query_leads(
     search: str = "",
     priorities: Optional[Sequence[str]] = None,
@@ -390,10 +396,10 @@ def query_leads(
     where: List[str] = []
     params: List[Any] = []
     if search.strip():
-        like = f"%{search.strip().lower()}%"
+        like = _like_pattern(search)
         where.append(
-            "(LOWER(channel_name) LIKE ? OR LOWER(email) LIKE ? "
-            "OR LOWER(country) LIKE ? OR LOWER(notes) LIKE ?)"
+            "(LOWER(channel_name) LIKE ? ESCAPE '\\' OR LOWER(email) LIKE ? ESCAPE '\\' "
+            "OR LOWER(country) LIKE ? ESCAPE '\\' OR LOWER(notes) LIKE ? ESCAPE '\\')"
         )
         params.extend([like, like, like, like])
     if priorities:

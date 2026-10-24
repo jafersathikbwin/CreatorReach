@@ -49,6 +49,16 @@ class DatabaseTests(DbTestCase):
         page1, _ = db.query_leads(limit=3, offset=0)
         self.assertFalse({r["channel_id"] for r in page1} & {r["channel_id"] for r in page2})
 
+    def test_search_treats_wildcards_literally(self):
+        db.insert_lead(make_lead("UC1", channel_name="100% Real Talk"))
+        db.insert_lead(make_lead("UC2", channel_name="100 Real Talk"))
+        db.insert_lead(make_lead("UC3", channel_name="Tech_Tips"))
+        db.insert_lead(make_lead("UC4", channel_name="TechXTips"))
+        _, total = db.query_leads(search="100%")
+        self.assertEqual(total, 1)
+        _, total = db.query_leads(search="tech_tips")
+        self.assertEqual(total, 1)
+
     def test_mark_sent_moves_stage_and_counts_today(self):
         db.insert_lead(make_lead("UC1"))
         db.mark_sent("UC1")
