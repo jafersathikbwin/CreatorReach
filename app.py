@@ -31,6 +31,7 @@ from src.database import (  # noqa: E402
     update_lead_crm,
     upsert_pitch,
 )
+from src.export import safe_export_frame  # noqa: E402
 from src.llm_pipeline import generate_pitches_bulk  # noqa: E402
 from src.mailer import (  # noqa: E402
     MailError,
@@ -474,7 +475,7 @@ def tab_leads() -> None:
         search=search, priorities=priorities or None, stages=stages or None,
         email_only=email_only, limit=None,
     )
-    export_df = leads_dataframe(all_rows, include_pitch=True)
+    export_df = safe_export_frame(leads_dataframe(all_rows, include_pitch=True))
     buffer = io.BytesIO()
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
         export_df.to_excel(writer, index=False, sheet_name="leads")
