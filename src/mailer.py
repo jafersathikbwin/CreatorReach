@@ -54,9 +54,14 @@ def is_valid_email(address: str) -> bool:
     return bool(EMAIL_RE.match((address or "").strip()))
 
 
+def _single_line(text: str) -> str:
+    """Collapse line breaks and repeated whitespace so a value is safe in a header."""
+    return " ".join((text or "").split())
+
+
 def default_subject(channel_name: str, brand_name: str) -> str:
-    name = (channel_name or "your channel").strip()
-    brand = (brand_name or "").strip()
+    name = _single_line(channel_name) or "your channel"
+    brand = _single_line(brand_name)
     return f"Quick idea for {name}" + (f" - {brand}" if brand else "")
 
 
@@ -78,7 +83,7 @@ def build_message(cfg: SmtpConfig, to_addr: str, subject: str, body: str) -> Ema
     msg = EmailMessage()
     msg["From"] = formataddr((cfg.sender_name, cfg.username)) if cfg.sender_name else cfg.username
     msg["To"] = to_addr.strip()
-    msg["Subject"] = subject
+    msg["Subject"] = _single_line(subject)
     msg["Date"] = formatdate(localtime=True)
     msg["Message-ID"] = make_msgid(domain=cfg.username.split("@")[-1] or None)
     if cfg.reply_to:

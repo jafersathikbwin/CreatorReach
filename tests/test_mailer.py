@@ -36,6 +36,14 @@ class MailerTests(unittest.TestCase):
         self.assertEqual(mailer.default_subject("Acme", "Co"), "Quick idea for Acme - Co")
         self.assertEqual(mailer.default_subject("", ""), "Quick idea for your channel")
 
+    def test_subject_is_kept_on_one_line(self):
+        self.assertEqual(
+            mailer.default_subject("Acme\r\nBcc: x@y.org", "Co"),
+            "Quick idea for Acme Bcc: x@y.org - Co",
+        )
+        msg = mailer.build_message(cfg(), "to@x.org", "Line one\nLine two", "Body")
+        self.assertEqual(msg["Subject"], "Line one Line two")
+
     def test_configured_flag(self):
         self.assertTrue(cfg().configured)
         self.assertFalse(cfg(password="").configured)
