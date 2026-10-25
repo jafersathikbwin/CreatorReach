@@ -314,12 +314,6 @@ def update_lead_crm(channel_id: str, stage: str, notes: str) -> None:
         )
 
 
-def delete_lead(channel_id: str) -> None:
-    init_db()
-    with get_connection() as conn:
-        conn.execute("DELETE FROM leads WHERE channel_id = ?", (channel_id,))
-
-
 # --------------------------------------------------------------------------- #
 # Reads
 # --------------------------------------------------------------------------- #
@@ -369,11 +363,6 @@ def count_sent_today() -> int:
                 "AND date(sent_at) = date('now')"
             ).fetchone()[0]
         )
-
-
-def get_all_leads() -> List[Dict[str, Any]]:
-    rows, _ = query_leads(limit=None)
-    return rows
 
 
 def _like_pattern(term: str) -> str:
