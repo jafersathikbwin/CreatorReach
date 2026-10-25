@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import html
 import io
 import math
 import sys
@@ -311,7 +312,7 @@ def run_scrape(
         progress.progress(1.0, text="Quota exceeded - resume tomorrow")
         st.session_state["scrape_notice"] = (
             "warn",
-            f"YouTube API quota is used up. Progress is saved - use <b>Resume search</b> tomorrow. ({exc})",
+            f"YouTube API quota is used up. Progress is saved - use <b>Resume search</b> tomorrow. ({html.escape(str(exc))})",
         )
     except Exception as exc:  # noqa: BLE001
         progress.empty()
