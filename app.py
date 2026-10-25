@@ -21,6 +21,7 @@ from src.config import get_settings, save_env_values  # noqa: E402
 from src.database import (  # noqa: E402
     PIPELINE_STAGES,
     count_sent_today,
+    get_lead,
     get_paused_search,
     get_search_state,
     get_stats,
@@ -630,7 +631,10 @@ def tab_outreach() -> None:
         elif remaining <= 0:
             st.warning("Today's send limit is reached. Raise it in Settings or continue tomorrow.")
         else:
-            sendable, skipped = select_sendable([by_id[cid] for cid in chosen_ids])
+            # Re-read from the database: another session may have emailed a lead or opted it out
+            # since this page loaded. Pitch edits above are already saved.
+            fresh = [lead for lead in (get_lead(cid) for cid in chosen_ids) if lead]
+            sendable, skipped = select_sendable(fresh)
             for reason in skipped:
                 st.caption(f"Skipped - {reason}")
             if not sendable:
