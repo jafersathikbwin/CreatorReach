@@ -28,7 +28,7 @@ STOPWORDS = {
     "video", "videos", "watch", "website", "welcome", "what", "when", "where", "with",
     "would", "your", "yours", "youtube", "business", "free", "best", "new", "get",
     "http", "www", "com", "org", "net", "mail", "gmail", "outlook", "hello", "thanks",
-    "inquiries", "inquiry", "enquiries", "business", "instagram", "twitter", "facebook",
+    "inquiries", "inquiry", "enquiries", "instagram", "twitter", "facebook",
 }
 
 NICHE_SEEDS = {
