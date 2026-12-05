@@ -6,7 +6,7 @@
 
 [![CI](https://img.shields.io/github/actions/workflow/status/jafersathikbwin/CreatorReach/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/jafersathikbwin/CreatorReach/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow?style=flat-square)](LICENSE) ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white) ![Streamlit](https://img.shields.io/badge/Streamlit-FF4B4B?style=flat-square&logo=streamlit&logoColor=white) ![SQLite](https://img.shields.io/badge/SQLite-003B57?style=flat-square&logo=sqlite&logoColor=white)
 
-[Overview](#overview) · [Features](#features) · [Lead Scoring](#lead-scoring) · [Getting Started](#getting-started) · [Usage](#usage) · [Responsible Sending](#sending-email-responsibly) · [Limitations](#known-limitations)
+[Overview](#overview) · [Features](#features) · [Lead Scoring](#lead-scoring) · [Getting Started](#getting-started) · [Usage](#usage) · [Responsible Sending](#sending-email-responsibly) · [Limitations](#limitations)
 
 </div>
 
@@ -160,7 +160,7 @@ python -m unittest discover -s tests -t . -v
 
 The tests use a temporary database and a fake YouTube API, so they run offline. GitHub Actions runs the same command on Python 3.10, 3.11 and 3.12 (`.github/workflows/ci.yml`).
 
-## Known Limitations
+## Limitations
 
 - Most creators do not publish an email in their description, so expect a modest share of leads to be directly emailable; the rest come with a LinkedIn, Instagram or X link for manual outreach.
 - YouTube's `regionCode` biases search results toward a market; it does not guarantee the channel is based there.
