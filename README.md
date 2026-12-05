@@ -80,6 +80,9 @@ Each lead can earn up to **180 points**. The points from these rules are added t
 | **Settings** | `config` reads `.env` and environment variables and writes changes back to `.env`. |
 
 ```text
+
+### Project Structure
+
 app.py                  Streamlit UI (4 tabs)
 src/config.py           Settings + safe .env read/write
 src/database.py         SQLite schema, migrations, scoring, CRM queries
