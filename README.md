@@ -28,6 +28,7 @@ CreatorReach is a local web app for creator outreach. Run it with `streamlit run
 ## Screenshots
 
 <img src="docs/images/leads.png" alt="Leads tab showing scored leads and stages">
+
 ### Lead Scoring
 
 Each lead can earn up to **180 points**. The points from these rules are added together to give the lead's total score.
