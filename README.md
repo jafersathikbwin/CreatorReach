@@ -25,20 +25,11 @@ CreatorReach is a local web app for creator outreach. Run it with `streamlit run
 | **Outreach** | Review and edit AI pitches inline, then send selected emails with a test-to-myself button, a daily limit, a delay between emails and a clear reason for every failure. |
 | **Settings** | API keys, SMTP, brand details, sending limits and an optional app password. Everything is saved to your local `.env`. |
 
-<!--
-SCREENSHOTS: add your own images to docs/images/, then remove the comment markers
-around this block. Use sample or anonymised data only (no real creator emails).
-
 ## Screenshots
 
-| Lead Scraper | Leads (CRM) |
-|---|---|
-| <img src="docs/images/lead-scraper.png" alt="Lead Scraper tab with search options"> | <img src="docs/images/leads.png" alt="Leads tab showing scored leads and stages"> |
+*Screenshot uses demo data.*
 
-| Outreach | Settings |
-|---|---|
-| <img src="docs/images/outreach.png" alt="Outreach tab with editable pitches"> | <img src="docs/images/settings.png" alt="Settings tab"> |
--->
+<img src="docs/images/leads.png" alt="Leads tab showing scored leads and stages">
 
 ### Lead Scoring
 
