@@ -79,10 +79,9 @@ Each lead can earn up to **180 points**. The points from these rules are added t
 | **Sending** | `mailer.send_many` sends one message at a time with a delay and a daily cap and reports each result straight away, so `database` can record it. |
 | **Settings** | `config` reads `.env` and environment variables and writes changes back to `.env`. |
 
-```text
-
 ### Project Structure
 
+```text
 app.py                  Streamlit UI (4 tabs)
 src/config.py           Settings + safe .env read/write
 src/database.py         SQLite schema, migrations, scoring, CRM queries
