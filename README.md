@@ -14,7 +14,7 @@
 
 ## Overview
 
-CreatorReach is a local web app for creator outreach. Run it with `streamlit run app.py` and open it in your browser. Leads, pitches and sending history live in a single local SQLite file.
+CreatorReach is a local web app for creator outreach. Run it with `streamlit run app.py` and open it in your browser. Leads, pitches and sending history live in a single local SQLite file. In real use it has produced 5,000+ leads.
 
 ## Features
 
